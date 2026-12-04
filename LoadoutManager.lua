@@ -515,26 +515,49 @@ end
 -- Equips the set bound to a loadout. Called out of combat only (ApplyLoadout checks).
 -- previousSet: name of the set the loadout before this one used. At the open bank Gear.lua swaps the two sets
 -- through the bank (fetch the new one, equip, store the old one); it calls Equip when the pieces have arrived.
+-- UseEquipmentSet returning true does not say the gear is on. So the set is looked at again EQUIP_CHECK seconds
+-- later and used once more, EQUIP_RETRIES times at most, unless pieces are missing or another set was asked for
+-- meanwhile. A safety net: a set that stayed off has not been seen in game.
+local EQUIP_CHECK, EQUIP_RETRIES = 1.5, 2
+local equipSerial = 0
 local function EquipBoundSet(name, previousSet, viaBank)
+    equipSerial = equipSerial + 1 -- also for a loadout without a set: the set of the one before is not used again
     if not name then return end
+    local serial, tries = equipSerial, 0
     local set = FindEquipmentSet(name)
     if not set then
         Print(("no equipment set \"%s\" on this character."):format(name))
         ProbeLine("equipment set %s: not on this character", name)
         return
     end
-    local function Equip()
+    local Equip
+    function Equip()
         local now = FindEquipmentSet(name) or set
         if now.equipped then
             ProbeLine("equipment set %s: already equipped", name)
             return
         end
         NS.equipQuietUntil = GetTime() + 4 -- the swap fires many equipment events; CheckGear waits for it
+        tries = tries + 1
         local ok = C_EquipmentSet.UseEquipmentSet(now.setID)
         ProbeLine("equipment set %s (id %s): UseEquipmentSet -> %s, items lost %s", name, tostring(now.setID), tostring(ok), tostring(now.lost))
         if ok then
             CharDB.naked = nil -- dressed by the set: naked mode (Gear.lua) is over
-            Print(("equipped \"%s\"."):format(name))
+            if tries == 1 then Print(("equipped \"%s\"."):format(name)) end
+            local used = tries
+            C_Timer.After(EQUIP_CHECK, function()
+                if serial ~= equipSerial or InCombatLockdown() or CharDB.naked then return end
+                local later = FindEquipmentSet(name)
+                if not later or later.equipped or (later.lost or 0) > 0 then return end
+                ProbeLine("equipment set %s: not on %.1f s after use %d", name, EQUIP_CHECK, used)
+                if used > EQUIP_RETRIES then
+                    if CharDB.lastApply then CharDB.lastApply.gearFailed = true end
+                    Print(("\"%s\" still not on after %d tries."):format(name, used))
+                    return
+                end
+                if CharDB.lastApply then CharDB.lastApply.gearTries = used + 1 end
+                Equip()
+            end)
         else
             Print(("could not equip \"%s\"."):format(name))
         end
@@ -604,6 +627,7 @@ local function MacroIndexByName(name)
 end
 
 -- Returns a pickup function for a saved slot entry (nil if it cannot be restored) and how it was resolved.
+-- Third value, for spells and items: the id the slot holds afterwards.
 -- offset: rank option of the target slot (nil = keep the saved rank, 0 = latest, 1 = latest -1, 2 = latest -2).
 local function PickupForEntry(entry, best, byID, offset)
     if entry.t == "spell" then
@@ -619,15 +643,15 @@ local function PickupForEntry(entry, best, byID, offset)
             how = how .. ", by name -> best rank"
         end
         if known then
-            return PickupRank(known), ("%s: book#%s id %s r%s"):format(how, tostring(known.index), tostring(known.spellID), tostring(known.rank))
+            return PickupRank(known), ("%s: book#%s id %s r%s"):format(how, tostring(known.index), tostring(known.spellID), tostring(known.rank)), known.spellID
         end
         if IsSpellKnown and IsSpellKnown(entry.id) then
-            return function() C_Spell.PickupSpell(entry.id) end, "IsSpellKnown -> C_Spell.PickupSpell"
+            return function() C_Spell.PickupSpell(entry.id) end, "IsSpellKnown -> C_Spell.PickupSpell", entry.id
         end
         -- Not known right now (other talents, rune not engraved): try the id anyway; the caller sees an empty cursor.
         return function() C_Spell.PickupSpell(entry.id) end, "spell not known, trying C_Spell.PickupSpell"
     elseif entry.t == "item" then
-        return PickupItemFn(entry.id), "C_Item.PickupItem " .. tostring(entry.id)
+        return PickupItemFn(entry.id), "C_Item.PickupItem " .. tostring(entry.id), entry.id
     elseif entry.t == "macro" then
         local index = MacroIndexByName(entry.name)
         if index then return PickupMacroFn(index), "macro by name -> index " .. index end
@@ -760,13 +784,31 @@ local function BeginSwitchQuiet()
     end)
 end
 
+-- True when the slot already holds what would be placed. Such a slot is left alone: every PlaceAction makes the
+-- game and every action bar addon redraw, and after a spec switch most slots are right already.
+local function AlreadyThere(slot, entry, wantID)
+    local actionType, id = GetActionInfo(slot)
+    actionType, id = Safe(actionType), Safe(id)
+    if actionType ~= entry.t or not id then return false end
+    if entry.t == "spell" or entry.t == "item" then return wantID ~= nil and id == wantID end
+    if entry.t == "macro" then return entry.name ~= nil and Safe(GetActionText(slot)) == entry.name end
+    return false
+end
+
+-- Milliseconds, for CharDB.lastApply (/lm timing): how long the last switch kept the game busy.
+local function Now()
+    return debugprofilestop and debugprofilestop() or GetTime() * 1000
+end
+
 -- previousName: the loadout that was on the bars before, when the caller knows better than CharDB.active
 -- (a spec switch before any loadout was applied).
 local function ApplyLoadout(loadout, reason, previousName)
     if CombatBlocked() then return end
     local run = ProbeBegin("apply", ("%s (%s)"):format(loadout.name, reason or "apply"))
+    local started = Now()
     local _, best, byID = ReadSpellbook()
     local placed, cleared, missing, waiting = 0, 0, {}, {}
+    local kept = 0
     local expected = {}
     local pending = { loadout = loadout.name, slots = {} }
     for slot = 1, MAX_SLOT do
@@ -777,11 +819,17 @@ local function ApplyLoadout(loadout, reason, previousName)
         local offset = EntryOffset(entry)
         CharDB.latest[slot] = entry and entry.t == "spell" and RankStored(entry.latest) or nil
         if entry then
-            local pickup, how = PickupForEntry(entry, best, byID, offset)
+            local pickup, how, wantID = PickupForEntry(entry, best, byID, offset)
             if offset then how = how .. (" [rank: %s]"):format(RankOptionText(offset)) end
             local ok, cursor, swapped = false, nil, nil
-            if pickup then ok, cursor, swapped = PlaceInto(slot, pickup) end
-            local result = ok and "PLACED" or (pickup and "NOCURSOR" or "UNRESOLVED")
+            local there = pickup and AlreadyThere(slot, entry, wantID)
+            if there then
+                ok, kept = true, kept + 1
+                seenSpell[slot] = SpellInSlot(slot)
+            elseif pickup then
+                ok, cursor, swapped = PlaceInto(slot, pickup)
+            end
+            local result = there and "ALREADY THERE" or (ok and "PLACED" or (pickup and "NOCURSOR" or "UNRESOLVED"))
             if ok then
                 placed = placed + 1
             elseif entry.t == "spell" or entry.t == "flyout" then
@@ -823,7 +871,12 @@ local function ApplyLoadout(loadout, reason, previousName)
         end
     end
     Print(("loadout \"%s\" applied: %d placed, %d cleared."):format(loadout.name, placed, cleared))
+    local barsMs = Now() - started
     EquipBoundSet(loadout.equipmentSet, previousSet, switching)
+    CharDB.lastApply = {
+        at = date("%Y-%m-%d %H:%M:%S"), loadout = loadout.name, reason = reason or "apply", barsMs = barsMs,
+        gearMs = Now() - started - barsMs, moved = placed - kept, kept = kept, cleared = cleared,
+    }
     BeginSwitchQuiet()
     if #waiting > 0 then
         table.sort(waiting)
@@ -1989,39 +2042,178 @@ frame:RegisterEvent("EQUIPMENT_SETS_CHANGED")
 pcall(frame.RegisterEvent, frame, "ACTIVE_TALENT_GROUP_CHANGED")
 pcall(frame.RegisterEvent, frame, "LEARNED_SPELL_IN_SKILL_LINE")
 pcall(frame.RegisterEvent, frame, "LEARNED_SPELL_IN_TAB")
+pcall(frame.RegisterEvent, frame, "PLAYER_TALENT_UPDATE")
+pcall(frame.RegisterEvent, frame, "TRAIT_CONFIG_UPDATED")
 
-local upgradeTimer, pendingTimer, barsTimer, gearTimer, specTimer
+local upgradeTimer, pendingTimer, barsTimer, gearTimer
 local pendingSpecApply, pendingSpecBefore
--- The spec switched: apply the loadout bound to the new spec (after a moment, so the new spells and the client's own
--- bar swap are in place). Without any spec binding nothing happens.
-local function OnSpecChanged()
-    if not CharDB then return end
-    local group = ActiveSpecGroup()
-    if group == CharDB.specGroup then return end
-    local before = CharDB.specLoadouts[CharDB.specGroup or 0] -- the loadout of the spec we come from
-    CharDB.specGroup = group
-    if not next(CharDB.specLoadouts) then return end
-    NS.specQuietUntil = GetTime() + 3
-    local name = CharDB.specLoadouts[group]
-    local loadout = name and FindLoadout(name)
-    if not loadout then
-        SetActive(nil) -- the bars belong to the other spec now
+-- A spec switch applies the loadout bound to the new spec. The game changes bars and spells for a while after the
+-- switch (its own bar swap, spells unlearned and learned), and what it does after our placing wins. So:
+--   1. The loadout waits until bars and spells have been quiet for SPEC_QUIET seconds, SPEC_CAP seconds after the
+--      switch at the latest. Only a slot whose content really changed counts (the event also comes for a macro
+--      that shows another icon).
+--   2. For REPAIR_WATCH seconds after applying, slots the game still changes are put back, REPAIR_PASSES times at most.
+local SPEC_QUIET, SPEC_CAP, REPAIR_PASSES, REPAIR_WATCH = 0.5, 2, 2, 5
+local OnSpecChanged, SpecBusy, StartSpecRepair
+do
+    local specTimer, repairTimer
+    local shown = {} -- slot -> what it held when last looked at
+    local function LookAtSlots()
+        for slot = 1, MAX_SLOT do shown[slot] = ActionText(slot) end
+    end
+    local specWait   -- { loadout, before, group, deadline, t0 }: the loadout that waits for the switch to finish
+    local specRepair -- { loadout, left, deadline, tried }: after applying it
+
+    -- Puts back the slots that differ from the loadout. tried[slot] = what a slot held after an earlier attempt:
+    -- placing again would not change it (an item used up, a spell that turns into another one), so it is left
+    -- alone. Returns the number of slots touched.
+    local function RepairBars(loadout, tried)
+        local _, _, all = BarDifferences(loadout)
+        local todo = {}
+        for slot, text in pairs(all) do
+            if tried[slot] ~= text then todo[#todo + 1] = slot end
+        end
+        if #todo == 0 then return 0 end
+        table.sort(todo)
+        local run = ProbeBegin("repair", loadout.name)
+        local _, best, byID = ReadSpellbook()
+        local pending = CharDB.pending
+        if not pending or pending.loadout ~= loadout.name then pending = { loadout = loadout.name, slots = {} } end
+        for _, slot in ipairs(todo) do
+            local entry = loadout.slots[slot]
+            local before = run and ActionText(slot)
+            if entry then
+                local pickup = PickupForEntry(entry, best, byID, SlotOffset(slot, entry))
+                local ok = pickup and PlaceInto(slot, pickup)
+                if not ok and (entry.t == "spell" or entry.t == "flyout") then
+                    if Safe(GetActionInfo(slot)) then ClearSlot(slot) end
+                    pending.slots[slot] = entry -- not known (yet): placed when learned
+                end
+            elseif Safe(GetActionInfo(slot)) then
+                ClearSlot(slot)
+            end
+            if run then ProbeLine("slot %d: %s | want %s | now=%s", slot, before, entry and EntryText(entry) or "empty", ActionText(slot)) end
+        end
+        CharDB.pending = next(pending.slots) and pending or nil
+        local _, _, after = BarDifferences(loadout)
+        local fixed = 0
+        for _, slot in ipairs(todo) do
+            if after[slot] then tried[slot] = after[slot] else fixed = fixed + 1 end
+        end
+        if fixed > 0 then
+            Print(("loadout \"%s\": %d slot%s put back after the spec switch."):format(loadout.name, fixed, fixed == 1 and "" or "s"))
+        end
         Changed()
-        return
+        if run then
+            ProbeLine("repair: %d touched, %d put back", #todo, fixed)
+            ProbeEnd()
+        end
+        return #todo
     end
-    if CharDB.editing then
-        Print(("spec %d: loadout \"%s\" not applied while you edit \"%s\"."):format(group, loadout.name, CharDB.editing.name))
-        return
-    end
-    if specTimer then specTimer:Cancel() end
-    specTimer = C_Timer.NewTimer(1.5, function()
-        specTimer = nil
-        if InCombatLockdown() then
-            pendingSpecApply, pendingSpecBefore = loadout, before
+
+    local function RepairAfterSpec()
+        repairTimer = nil
+        local job = specRepair
+        if not job then return end
+        if InCombatLockdown() or CharDB.editing or ActiveLoadout() ~= job.loadout then
+            specRepair = nil
             return
         end
-        ApplyLoadout(loadout, "spec " .. group, before)
-    end)
+        local started = Now()
+        local touched = RepairBars(job.loadout, job.tried)
+        LookAtSlots() -- our own placing is not a change by the game
+        if touched > 0 then
+            job.left = job.left - 1
+            local last = CharDB.lastApply
+            if last and last.loadout == job.loadout.name then
+                last.repairs = last.repairs or {}
+                last.repairs[#last.repairs + 1] = { ms = Now() - started, slots = touched }
+            end
+            BeginSwitchQuiet() -- what still differs after this is the baseline, nothing to save
+        end
+        if job.left <= 0 or GetTime() > job.deadline then specRepair = nil end
+    end
+
+    -- The loadout of a spec switch is on the bars: look again once they are quiet.
+    function StartSpecRepair(loadout, look)
+        if look then LookAtSlots() end
+        specRepair = { loadout = loadout, left = REPAIR_PASSES, deadline = GetTime() + REPAIR_WATCH, tried = {} }
+        if repairTimer then repairTimer:Cancel() end
+        repairTimer = C_Timer.NewTimer(SPEC_QUIET, RepairAfterSpec)
+    end
+
+    local function ApplySpecLoadout()
+        local wait = specWait
+        specWait, specTimer = nil, nil
+        if not wait then return end
+        if InCombatLockdown() then
+            pendingSpecApply, pendingSpecBefore = wait.loadout, wait.before
+            return
+        end
+        NS.specQuietUntil = nil -- from here on the loadout's own quiet time covers the bars
+        ApplyLoadout(wait.loadout, "spec " .. wait.group, wait.before)
+        if CharDB.lastApply then CharDB.lastApply.waited = GetTime() - wait.t0 end
+        LookAtSlots()
+        StartSpecRepair(wait.loadout)
+    end
+
+    -- The game changed a slot (slot = its number) or spells and talents (slot = nil): a waiting loadout moves
+    -- back, and after applying a changed slot is looked at again.
+    function SpecBusy(slot)
+        if not (specWait or specRepair) then return end
+        local slotChanged = slot ~= nil
+        slot = Safe(slot)
+        if type(slot) == "number" and slot >= 1 and slot <= MAX_SLOT then
+            local text = ActionText(slot)
+            if shown[slot] == text then return end -- same content: an icon or a state changed, not the slot
+            shown[slot] = text
+        end
+        if specWait then
+            if specTimer then specTimer:Cancel() end
+            specTimer = C_Timer.NewTimer(math.max(0, math.min(SPEC_QUIET, specWait.deadline - GetTime())), ApplySpecLoadout)
+        elseif specRepair and slotChanged then
+            if GetTime() > specRepair.deadline then
+                specRepair = nil
+                return
+            end
+            if repairTimer then repairTimer:Cancel() end
+            repairTimer = C_Timer.NewTimer(SPEC_QUIET, RepairAfterSpec)
+        end
+    end
+
+    -- The spec switched: apply the loadout bound to the new spec once the switch is through. Without any spec
+    -- binding nothing happens.
+    function OnSpecChanged()
+        if not CharDB then return end
+        local group = ActiveSpecGroup()
+        if group == CharDB.specGroup then return end
+        local before = CharDB.specLoadouts[CharDB.specGroup or 0] -- the loadout of the spec we come from
+        CharDB.specGroup = group
+        if not next(CharDB.specLoadouts) then return end
+        -- An edit left open ends here, unsaved: the game has put the other spec's bars up, so there is nothing
+        -- left to save or to put back. (It used to block the spec loadout: a forgotten edit meant no bars and no
+        -- gear on any spec switch, user 2026-12-04.)
+        if CharDB.editing then
+            Print(("edit of \"%s\" ended by the spec switch, not saved."):format(CharDB.editing.name))
+            StopEditing()
+            Changed()
+        end
+        specRepair = nil
+        NS.specQuietUntil = GetTime() + SPEC_CAP + 1 -- no "save your bars?" for the old loadout meanwhile
+        local name = CharDB.specLoadouts[group]
+        local loadout = name and FindLoadout(name)
+        if not loadout then
+            NS.specQuietUntil = GetTime() + 3
+            specWait = nil
+            if specTimer then specTimer:Cancel() end
+            SetActive(nil) -- the bars belong to the other spec now
+            Changed()
+            return
+        end
+        specWait = { loadout = loadout, before = before, group = group, deadline = GetTime() + SPEC_CAP, t0 = GetTime() }
+        LookAtSlots()
+        SpecBusy()
+    end
 end
 local loggedIn = false
 -- Bars and gear are checked a moment after the last change, so dragging several things gives one prompt.
@@ -2093,6 +2285,7 @@ frame:SetScript("OnEvent", function(_, event, arg1)
     elseif event == "ACTIONBAR_SLOT_CHANGED" then
         NoteSlot(arg1)
         ScheduleBarsCheck()
+        SpecBusy(arg1 or 0)
     elseif event == "EQUIPMENT_SETS_CHANGED" then
         if loggedIn then SyncAllLoadoutMacroIcons() end -- a set icon changed in the Equipment Manager
     elseif event == "PLAYER_EQUIPMENT_CHANGED" then
@@ -2107,10 +2300,15 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         if pendingSpecApply then
             local loadout = pendingSpecApply
             pendingSpecApply = nil
+            NS.specQuietUntil = nil
             ApplyLoadout(loadout, "spec switch after combat", pendingSpecBefore)
+            StartSpecRepair(loadout, true)
         end
         FillPending("after combat")
+    elseif event == "PLAYER_TALENT_UPDATE" or event == "TRAIT_CONFIG_UPDATED" then
+        SpecBusy()
     elseif event == "SPELLS_CHANGED" then
+        SpecBusy()
         if loggedIn and slotDefault == nil and MigrateRankDefault() then SeeAllSlots() end
         if CharDB and CharDB.pending then
             if pendingTimer then pendingTimer:Cancel() end
@@ -2120,6 +2318,7 @@ frame:SetScript("OnEvent", function(_, event, arg1)
             end)
         end
     elseif event == "LEARNED_SPELL_IN_SKILL_LINE" or event == "LEARNED_SPELL_IN_TAB" then
+        SpecBusy()
         ScheduleUpgrade()
     end
 end)
@@ -2261,6 +2460,19 @@ SlashCmdList.LOADOUTMANAGER = function(msg)
     elseif cmd == "load" and rest ~= "" then
         local loadout = FindLoadout(rest)
         if loadout then ApplyLoadout(loadout) else Print(("no loadout \"%s\"."):format(rest)) end
+    elseif cmd == "timing" then
+        local last = CharDB.lastApply
+        if not last then
+            Print("timing: no loadout applied yet.")
+        else
+            Print(("%s \"%s\" (%s)%s"):format(last.at, last.loadout, last.reason,
+                last.waited and (": waited %.1f s"):format(last.waited) or ""))
+            Print(("bars %d ms (%d placed, %d already there, %d cleared), gear %d ms%s"):format(last.barsMs, last.moved,
+                last.kept, last.cleared, last.gearMs, last.gearTries and (", set used %d times%s"):format(last.gearTries, last.gearFailed and ", not on" or "") or ""))
+            for i, r in ipairs(last.repairs or {}) do
+                Print(("repair %d: %d ms, %d slots"):format(i, r.ms, r.slots))
+            end
+        end
     elseif cmd == "probe" then
         ProbeCommand(rest)
     elseif NS.GearCommand and NS.GearCommand(cmd, rest) then
@@ -2276,6 +2488,7 @@ SlashCmdList.LOADOUTMANAGER = function(msg)
         Print("/lm menu - quick loadout menu")
         Print("/lm minimap - show or hide the minimap button")
         Print("/lm probe - diagnostics for loadouts (records every step, see /lm probe)")
+        Print("/lm timing - how long the last loadout switch took")
         Print("/lm rank - list the slots with their own rank option (default: latest; set it in the slot's menu)")
         Print("/lm save <name> | /lm load <name> | /lm list - action bar loadouts")
         Print("/lm naked - armor and weapons into the bags, again to dress")

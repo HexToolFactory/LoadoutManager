@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.1
+- Spec switch: the loadout is applied once the game is done with the switch (bars and spells quiet for half a
+  second, 2 s after the switch at the latest) instead of a fixed 1.5 s after it, so the game's own bar changes no
+  longer land on top of it.
+- Slots the game still changes in the seconds after that are put back (twice at most), with one chat line.
+- Faster switch: a slot that already holds the right action is left alone instead of being placed again.
+- A spec switch ends an edit that was left open (not saved) and applies the spec's loadout and gear set. Before,
+  an open edit blocked both on every spec switch.
+- Gear set: checked 1.5 s after equipping and used again (twice at most) when the game did not put it on.
+- `/lm timing` shows how long the last loadout switch took (bars and gear).
+
 ## 2.1.0
 - New comparison window: **Shift + Alt + left click** an item (bags, character window, loot, chat link, the gear
   sets window) to see it against the piece of every gear set. One column per set with its loadout and talent spec,
